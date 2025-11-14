@@ -8,3 +8,10 @@ keywords = ["tree", "atomic"]
 categories = ["data-structures"]
 repository = "https://github.com/4lineclear/silva"
 
+[dev-dependencies]
+approx = "0.5"
+criterion = { version = "0.7", features = ["html_reports"] }
+
+[[bench]]
+name = "benches"
+harness = false

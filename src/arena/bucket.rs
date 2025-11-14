@@ -1,18 +1,35 @@
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::{alloc, slice};
+
+use crate::atom::AtomOnceLock;
+use crate::atom::AtomSpec;
 
 use super::raw::Location;
 
-pub struct Bucket<T> {
+pub struct Bucket<T, AS: AtomSpec> {
     // NOTE: seems to be about as performant on linux, should check other platforms
-    entries: OnceLock<NonNull<T>>,
+    entries: AS::OnceLock<NonNull<T>>,
 }
 
-impl<T> Bucket<T> {
-    #[expect(clippy::declare_interior_mutable_const)]
+#[expect(clippy::non_send_fields_in_send_ty)]
+unsafe impl<T, AS> Send for Bucket<T, AS>
+where
+    AS: AtomSpec,
+    AS::OnceLock<T>: Send,
+    T: Send,
+{
+}
+unsafe impl<T, AS> Sync for Bucket<T, AS>
+where
+    AS: AtomSpec,
+    AS::OnceLock<T>: Sync,
+    T: Sync,
+{
+}
+
+impl<T, AS: AtomSpec> Bucket<T, AS> {
     pub const EMPTY: Self = Self {
-        entries: OnceLock::new(),
+        entries: AS::OnceLock::EMPTY,
     };
 
     /// Get an item at `entry`
@@ -48,7 +65,7 @@ impl<T> Bucket<T> {
     ///
     /// The provided length must be non-zero & the correct amount for this bucket.
     /// This bucket's entries must also be uninitialized.
-    pub unsafe fn overwrite(&self, len: usize) {
+    pub unsafe fn write(&self, len: usize) {
         // SAFETY: len soundness upheld by caller
         let r = self.entries.set(unsafe { Self::alloc(len) }.0);
         debug_assert!(r.is_ok(), "entries overwritten");

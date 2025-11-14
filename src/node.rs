@@ -1,49 +1,57 @@
 //! The nodes within an arena
 
 use std::fmt;
-use std::ptr::{self, NonNull};
-use std::sync::Arc;
-use std::sync::atomic::AtomicPtr;
+use std::ptr::NonNull;
 use std::sync::atomic::Ordering::AcqRel;
 use std::sync::atomic::Ordering::Acquire;
 
+use crate::atom::Atom;
+use crate::atom::AtomPtr;
+use crate::atom::AtomSpec;
 use crate::{Arena, Index};
 
 /// A node within an arena
-pub struct Node<T> {
+pub struct Node<T, AS: AtomSpec> {
     /// This node's index, added for convenience
     index: Index,
     /// This nodes's parent
-    parent: *const Self,
+    parent: Option<NonNull<Self>>,
     /// This nodes's last added child
-    child: AtomicPtr<Self>,
+    child: AS::Ptr<Self>,
     /// The node after this one
-    next: *const Self,
+    next: Option<NonNull<Self>>,
     /// The node's data
     pub value: T,
 }
 
-impl<T: fmt::Debug> fmt::Debug for Node<T> {
+unsafe impl<T, AS> Send for Node<T, AS>
+where
+    AS: AtomSpec,
+    AS::Ptr<Self>: Send,
+    T: Send,
+{
+}
+unsafe impl<T, AS> Sync for Node<T, AS>
+where
+    AS: AtomSpec,
+    AS::Ptr<Self>: Sync,
+    T: Sync,
+{
+}
+
+impl<T: fmt::Debug, AS: AtomSpec> fmt::Debug for Node<T, AS> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Node")
             .field("index", &self.index)
-            .field("parent", &self.parent().map(Node::index))
-            .field("child", &self.child().map(Node::index))
-            .field("next", &self.next().map(Node::index))
+            .field("parent", &self.parent().map(Self::index))
+            .field("child", &self.child().map(Self::index))
+            .field("next", &self.next().map(Self::index))
             .field("value", &self.value)
             .finish()
     }
 }
 
-const fn map_ref<T>(v: Option<&T>) -> *const T {
-    if let Some(v) = v {
-        ptr::from_ref(v)
-    } else {
-        ptr::null()
-    }
-}
-
-impl<T> Node<T> {
+impl<T, AS: AtomSpec> Node<T, AS> {
     /// create a new node
     ///
     /// # Safety
@@ -52,9 +60,12 @@ impl<T> Node<T> {
     pub(crate) const unsafe fn new(index: Index, parent: Option<&Self>, value: T) -> Self {
         Self {
             index,
-            parent: map_ref(parent),
-            child: AtomicPtr::new(ptr::null_mut()),
-            next: ptr::null_mut(),
+            parent: match parent {
+                Some(v) => Some(NonNull::from_ref(v)),
+                None => None,
+            },
+            child: AS::Ptr::NULL,
+            next: None,
             value,
         }
     }
@@ -64,7 +75,7 @@ impl<T> Node<T> {
     /// # Panics
     ///
     /// panics if this `node` is not from the given `arena`
-    pub fn handle(&self, arena: &Arc<crate::Arena<T>>) -> Handle<T> {
+    pub fn handle(&self, arena: &AS::Rc<crate::Arena<T, AS>>) -> Handle<T, AS> {
         if arena.contains(self) {
             // SAFETY: node is confirmed to be in the arena
             unsafe { Handle::new(self, arena) }
@@ -74,7 +85,7 @@ impl<T> Node<T> {
     }
 
     /// A convenient wrapper for debugging a node
-    pub const fn debug(&self) -> DebugNode<T> {
+    pub const fn debug(&self) -> DebugNode<'_, T, AS> {
         DebugNode(self)
     }
 
@@ -86,10 +97,9 @@ impl<T> Node<T> {
     /// Get this node's parent
     ///
     /// If [`None`] this node is a root
-    #[expect(clippy::missing_const_for_fn)]
     pub fn parent(&self) -> Option<&Self> {
         // SAFETY: Node.parent is always sound
-        unsafe { self.parent.as_ref() }
+        Some(unsafe { self.parent?.as_ref() })
     }
 
     /// Get this node's latest child
@@ -101,10 +111,9 @@ impl<T> Node<T> {
     }
 
     /// Get this node's next sibling
-    #[expect(clippy::missing_const_for_fn)]
     pub fn next(&self) -> Option<&Self> {
         // SAFETY: Node.next is always sound
-        unsafe { self.next.as_ref() }
+        Some(unsafe { self.next?.as_ref() })
     }
 
     /// Add a child to this node
@@ -113,14 +122,12 @@ impl<T> Node<T> {
     ///
     /// The given `node` must belong to the same arena as this one. The ptr to
     /// the `node` must be valid.
-    pub(crate) unsafe fn add_child(&self, child: *mut Self) {
-        // SAFETY: upheld by caller
-        debug_assert!(unsafe { ptr::eq((*child).parent, self) });
-
+    pub(crate) unsafe fn set_child(&self, child: *mut Self) {
+        // https://en.wikipedia.org/wiki/Non-blocking_linked_list
         let mut prev = self.child.load(Acquire);
         loop {
             // SAFETY: upheld by caller
-            unsafe { (*child).next = prev };
+            unsafe { (*child).next = NonNull::new(prev) };
 
             match self
                 .child
@@ -135,39 +142,44 @@ impl<T> Node<T> {
     /// Iterate over the ancestors of this node
     ///
     /// Iterator starts from this node's parent
-    pub fn ancestors(&self) -> Ancestors<'_, T> {
+    pub fn ancestors(&self) -> Ancestors<'_, T, AS> {
         Ancestors {
             curr: self.parent(),
         }
     }
 
     /// Iterate over the children of this node
-    pub fn children(&self) -> Next<'_, T> {
+    pub fn children(&self) -> Next<'_, T, AS> {
         Next { curr: self.child() }
     }
 
     /// Iterate over the next(previously added) nodes
     ///
     /// Skips this node
-    pub fn iter_next(&self) -> Next<'_, T> {
+    pub fn iter_next(&self) -> Next<'_, T, AS> {
         Next { curr: self.next() }
     }
 }
 
 /// Iterates over nodes using [`Node::next`]
-#[derive(Debug)]
-pub struct Next<'a, T> {
-    curr: Option<&'a Node<T>>,
+pub struct Next<'a, T, AS: AtomSpec> {
+    curr: Option<&'a Node<T, AS>>,
 }
 
-impl<T> Clone for Next<'_, T> {
+impl<T: fmt::Debug, AS: AtomSpec> fmt::Debug for Next<'_, T, AS> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Next").field("curr", &self.curr).finish()
+    }
+}
+
+impl<T, AS: AtomSpec> Clone for Next<'_, T, AS> {
     fn clone(&self) -> Self {
         Self { curr: self.curr }
     }
 }
 
-impl<'a, T> Iterator for Next<'a, T> {
-    type Item = &'a Node<T>;
+impl<'a, T, AS: AtomSpec> Iterator for Next<'a, T, AS> {
+    type Item = &'a Node<T, AS>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let node = self.curr.take()?;
@@ -177,19 +189,26 @@ impl<'a, T> Iterator for Next<'a, T> {
 }
 
 /// Iterates over nodes using [`Node::parent`]
-#[derive(Debug)]
-pub struct Ancestors<'a, T> {
-    curr: Option<&'a Node<T>>,
+pub struct Ancestors<'a, T, AS: AtomSpec> {
+    curr: Option<&'a Node<T, AS>>,
 }
 
-impl<T> Clone for Ancestors<'_, T> {
+impl<T: fmt::Debug, AS: AtomSpec> fmt::Debug for Ancestors<'_, T, AS> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Ancestors")
+            .field("curr", &self.curr)
+            .finish()
+    }
+}
+
+impl<T, AS: AtomSpec> Clone for Ancestors<'_, T, AS> {
     fn clone(&self) -> Self {
         Self { curr: self.curr }
     }
 }
 
-impl<'a, T> Iterator for Ancestors<'a, T> {
-    type Item = &'a Node<T>;
+impl<'a, T, AS: AtomSpec> Iterator for Ancestors<'a, T, AS> {
+    type Item = &'a Node<T, AS>;
 
     fn next(&mut self) -> Option<Self::Item> {
         let node = self.curr.take()?;
@@ -200,23 +219,36 @@ impl<'a, T> Iterator for Ancestors<'a, T> {
 
 /// A non-owning handle to a node
 ///
-/// Uses an [`Arc`] to an [`Arena`] to safely forego a lifetime
-pub struct Handle<T> {
-    node: NonNull<Node<T>>,
-    arena: Arc<Arena<T>>,
+/// Uses an shared pointer to an [`Arena`] to safely forego a lifetime
+pub struct Handle<T, AS: AtomSpec> {
+    node: NonNull<Node<T, AS>>,
+    arena: AS::Rc<Arena<T, AS>>,
 }
 
-impl<T: fmt::Debug> fmt::Debug for Handle<T> {
+impl<T: fmt::Debug, AS: AtomSpec> fmt::Debug for Handle<T, AS> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         self.node().fmt(f)
     }
 }
 
 // SAFETY: mirrors Arc
-unsafe impl<T: Send + Sync> Send for Handle<T> {}
-unsafe impl<T: Send + Sync> Sync for Handle<T> {}
+#[expect(clippy::non_send_fields_in_send_ty)]
+unsafe impl<T, AS> Send for Handle<T, AS>
+where
+    AS: AtomSpec,
+    AS::Rc<Self>: Send + Sync,
+    T: Send + Sync,
+{
+}
+unsafe impl<T, AS> Sync for Handle<T, AS>
+where
+    AS: AtomSpec,
+    AS::Rc<Self>: Send + Sync,
+    T: Send + Sync,
+{
+}
 
-impl<T> Clone for Handle<T> {
+impl<T, AS: AtomSpec> Clone for Handle<T, AS> {
     fn clone(&self) -> Self {
         Self {
             node: self.node,
@@ -225,13 +257,13 @@ impl<T> Clone for Handle<T> {
     }
 }
 
-impl<T> Handle<T> {
+impl<T, AS: AtomSpec> Handle<T, AS> {
     /// create a new handle
     ///
     /// # Safety
     ///
     /// The given node should be obtained from the given [`Arena`]
-    pub(crate) unsafe fn new(node: &Node<T>, arena: &Arc<Arena<T>>) -> Self {
+    pub(crate) unsafe fn new(node: &Node<T, AS>, arena: &AS::Rc<Arena<T, AS>>) -> Self {
         debug_assert!(
             arena.contains(node),
             "given node does not belong to this arena"
@@ -243,20 +275,20 @@ impl<T> Handle<T> {
     }
 
     /// Get the underlying arena
-    pub const fn arena(&self) -> &Arc<Arena<T>> {
+    pub const fn arena(&self) -> &AS::Rc<Arena<T, AS>> {
         &self.arena
     }
 
     /// Get this handle's node
-    pub const fn node(&self) -> &Node<T> {
+    pub const fn node(&self) -> &Node<T, AS> {
         // SAFETY: when correctly created(according to Handle::new)
         // this should always be valid
         unsafe { self.node.as_ref() }
     }
 }
 
-impl<T> std::ops::Deref for Handle<T> {
-    type Target = Node<T>;
+impl<T, AS: AtomSpec> std::ops::Deref for Handle<T, AS> {
+    type Target = Node<T, AS>;
 
     fn deref(&self) -> &Self::Target {
         self.node()
@@ -264,9 +296,9 @@ impl<T> std::ops::Deref for Handle<T> {
 }
 
 /// A recursively printing wrapper over a node
-pub struct DebugNode<'a, T>(pub &'a Node<T>);
+pub struct DebugNode<'a, T, AS: AtomSpec>(pub &'a Node<T, AS>);
 
-impl<T: fmt::Debug> fmt::Debug for DebugNode<'_, T> {
+impl<T: fmt::Debug, AS: AtomSpec> fmt::Debug for DebugNode<'_, T, AS> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self(node) = self;
 
@@ -278,9 +310,9 @@ impl<T: fmt::Debug> fmt::Debug for DebugNode<'_, T> {
     }
 }
 
-struct DebugChildren<'a, T>(Next<'a, T>);
+struct DebugChildren<'a, T, AS: AtomSpec>(Next<'a, T, AS>);
 
-impl<T: fmt::Debug> fmt::Debug for DebugChildren<'_, T> {
+impl<T: fmt::Debug, AS: AtomSpec> fmt::Debug for DebugChildren<'_, T, AS> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_list()
             .entries(self.0.clone().map(DebugNode))

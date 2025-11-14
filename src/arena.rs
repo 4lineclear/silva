@@ -7,31 +7,39 @@
 //! [boxcar]: https://github.com/ibraheemdev/boxcar
 //! [slotmap-boxcar]: https://github.com/SabrinaJewson/boxcar.rs
 //! [sharded-slab]: https://github.com/hawkw/sharded-slab
+//!
+//!
 
-use crate::{AsParent, Index, Node};
+use crate::{
+    Index, Node,
+    atom::{AtomSpec, Local, Shared},
+};
 
-// NOTE: should move bucket & slot to be submodules of raw
-
-mod bucket;
-mod raw;
-mod slot;
+pub mod bucket;
+pub mod raw;
+pub mod slot;
 
 // export just for Index
 pub use raw::MAX_INDEX;
 
+/// An alias for a non thread safe [`Arena`]
+pub type LocalArena<T> = Arena<T, Local>;
+/// An alias for a thread safe [`Arena`]
+pub type SharedArena<T> = Arena<T, Shared>;
+
 /// The arena where [`Node`]s are stored
-pub struct Arena<T> {
-    raw: raw::Arena<T>,
+pub struct Arena<T, AS: AtomSpec> {
+    raw: raw::Arena<T, AS>,
 }
 
-impl<T> Default for Arena<T> {
+impl<T, AS: AtomSpec> Default for Arena<T, AS> {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl<T> std::ops::Index<Index> for Arena<T> {
-    type Output = Node<T>;
+impl<T, AS: AtomSpec> std::ops::Index<Index> for Arena<T, AS> {
+    type Output = Node<T, AS>;
 
     #[inline]
     fn index(&self, index: Index) -> &Self::Output {
@@ -39,7 +47,7 @@ impl<T> std::ops::Index<Index> for Arena<T> {
     }
 }
 
-impl<T> Arena<T> {
+impl<T, AS: AtomSpec> Arena<T, AS> {
     /// Construct a new, empty, tree.
     pub const fn new() -> Self {
         Self {
@@ -62,31 +70,22 @@ impl<T> Arena<T> {
     /// Get the node of the given [`Index`]
     ///
     /// This returns an option since `index` may have come from another [`Arena`]
-    pub fn get(&self, index: Index) -> Option<&Node<T>> {
+    pub fn get(&self, index: Index) -> Option<&Node<T, AS>> {
         self.raw.get(index)
     }
 
     /// Add a new node
-    pub fn push(&self, parent: impl AsParent<T>, value: T) -> &Node<T> {
-        self.raw.push_with(parent.get(self), |_| value)
+    pub fn push(&self, parent: Option<Index>, value: T) -> &Node<T, AS> {
+        self.raw.push_with(parent, |_| value)
     }
 
     /// Add a new node using the given function
-    pub fn push_with(&self, parent: impl AsParent<T>, f: impl FnOnce(Index) -> T) -> &Node<T> {
-        self.raw.push_with(parent.get(self), f)
-    }
-
-    /// Add new nodes using the given iterator
-    pub fn push_all(
-        &self,
-        parent: impl AsParent<T>,
-        values: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
-    ) -> impl ExactSizeIterator<Item = &Node<T>> {
-        self.raw.push_all(parent.get(self), values.into_iter())
+    pub fn push_with(&self, parent: Option<Index>, f: impl FnOnce(Index) -> T) -> &Node<T, AS> {
+        self.raw.push_with(parent, f)
     }
 
     /// returns `true` if the given node belongs to this arena
-    pub fn contains(&self, node: &Node<T>) -> bool {
+    pub fn contains(&self, node: &Node<T, AS>) -> bool {
         self.raw.contains(node)
     }
 
@@ -102,47 +101,3 @@ impl<T> Arena<T> {
         self.raw.capacity()
     }
 }
-
-// struct IterNodes<'a, T> {
-//     pos: usize,
-//     arena: &'a Arena<T>,
-// }
-//
-// impl<'a, T> IterNodes<'a, T> {
-//     fn new(arena: &'a Arena<T>) -> Self {
-//         let pos = 0;
-//         Self { pos, arena }
-//     }
-// }
-//
-// struct MaybeNode<'a, T>(Option<&'a Node<T>>);
-//
-// impl<'a, T: fmt::Debug> fmt::Debug for MaybeNode<'a, T> {
-//     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-//         if let Some(node) = self.0 {
-//             node.fmt(f)
-//         } else {
-//             f.write_str("null")
-//         }
-//     }
-// }
-//
-// impl<'a, T> Iterator for IterNodes<'a, T> {
-//     type Item = MaybeNode<'a, T>;
-//
-//     fn next(&mut self) -> Option<Self::Item> {
-//         if self.pos >= self.arena.count() {
-//             return None;
-//         }
-//
-//         let node = self.arena.get(unsafe { Index::new_unchecked(self.pos) });
-//         self.pos += 1;
-//         Some(MaybeNode(node))
-//     }
-// }
-//
-// impl<T: fmt::Debug> fmt::Debug for Arena<T> {
-//     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-//         f.debug_list().entries(IterNodes::new(self)).finish()
-//     }
-// }

@@ -1,9 +1,11 @@
 use std::ptr;
-use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering::{Acquire, Relaxed};
 
 use crate::Index;
 use crate::Node;
+use crate::atom::Atom;
+use crate::atom::AtomNum;
+use crate::atom::AtomSpec;
 
 use super::bucket::Bucket;
 use super::slot::Slot;
@@ -19,19 +21,13 @@ pub const BUCKETS: usize = SLOTS - 1 - ZERO_BUCKET;
 /// The inclusive max index(slot) able to be stored
 pub const MAX_INDEX: usize = isize::MAX as usize - SLOTS;
 
-pub struct Arena<T> {
-    buckets: [Bucket<Slot<T>>; BUCKETS],
-    index: AtomicUsize,
-    count: AtomicUsize,
+pub struct Arena<T, AS: AtomSpec> {
+    buckets: [Bucket<Slot<T, AS>, AS>; BUCKETS],
+    index: AS::Usize,
+    count: AS::Usize,
 }
 
-#[allow(clippy::non_send_fields_in_send_ty)]
-unsafe impl<T: Send> Send for Arena<T> {}
-unsafe impl<T: Send + Sync> Sync for Arena<T> {}
-
-// NOTE: can make drop much faster if we use the Arena's properties.
-
-impl<T> Drop for Arena<T> {
+impl<T, AS: AtomSpec> Drop for Arena<T, AS> {
     fn drop(&mut self) {
         debug_assert_eq!(*self.index.get_mut(), *self.count.get_mut());
 
@@ -42,12 +38,11 @@ impl<T> Drop for Arena<T> {
     }
 }
 
-impl<T> Arena<T> {
-    #[expect(clippy::declare_interior_mutable_const)]
+impl<T, AS: AtomSpec> Arena<T, AS> {
     const EMPTY: Self = Self {
         buckets: [Bucket::EMPTY; BUCKETS],
-        index: AtomicUsize::new(0),
-        count: AtomicUsize::new(0),
+        index: AS::Usize::EMPTY,
+        count: AS::Usize::EMPTY,
     };
 
     /// Construct a new, empty, arena
@@ -62,53 +57,40 @@ impl<T> Arena<T> {
         let mut arena = Self::new();
         for (i, bucket) in arena.buckets[..=loc.bucket].iter_mut().enumerate() {
             // SAFETY: bucket is uninit, capacity is based on i, which is correct
-            unsafe { bucket.overwrite(Location::capacity(i)) };
+            unsafe { bucket.write(Location::capacity(i)) };
         }
         arena
     }
 
     /// Get a node at index
-    pub fn get(&self, index: Index) -> Option<&Node<T>> {
+    pub fn get(&self, index: Index) -> Option<&Node<T, AS>> {
         // SAFETY: using loc.bucket & loc.entry always results in sound indexing
         let loc = Location::new(index);
         unsafe { self.bucket_at(loc).get(loc.entry) }?.get()
     }
 
     /// Returns a unique index for insertion.
+    #[inline]
     fn next_index(&self) -> Index {
-        if let index @ ..=MAX_INDEX = self.index.fetch_add(1, Relaxed) {
-            // SAFETY: checked above
-            unsafe { Index::new_unchecked(index) }
-        } else {
+        let Some(index) = Index::new(self.index.fetch_add(1, Relaxed)) else {
             self.index.fetch_sub(1, Relaxed);
             panic!("capacity overflow");
-        }
+        };
+
+        index
     }
 
-    pub fn push_with(&self, parent: Option<&Node<T>>, f: impl FnOnce(Index) -> T) -> &Node<T> {
+    pub fn push_with(&self, parent: Option<Index>, f: impl FnOnce(Index) -> T) -> &Node<T, AS> {
+        let parent = self.read_parent(parent);
         let index = self.next_index();
+
         // SAFETY: Index is unique
         unsafe { self.add_node(parent, index, f(index)) }
     }
 
-    pub fn push_all(
-        &self,
-        parent: Option<&Node<T>>,
-        values: impl ExactSizeIterator<Item = T>,
-    ) -> impl ExactSizeIterator<Item = &Node<T>> {
-        let origin = self
-            .index
-            .fetch_update(Relaxed, Relaxed, |index| {
-                index.checked_add(values.len()).filter(|&n| n <= MAX_INDEX)
-            })
-            .expect("capacity overflow");
-        let len = values.len();
-
-        values.enumerate().map(move |(i, value)| {
-            assert!(i < len, "iterator returned extra value");
-            // SAFETY: index is unique & checked above
-            unsafe { self.add_node(parent, Index::new_unchecked(origin + i), value) }
-        })
+    #[inline]
+    fn read_parent(&self, index: Option<Index>) -> Option<&Node<T, AS>> {
+        Some(self.get(index?).expect("Missing Parent"))
     }
 
     /// add a new node
@@ -117,14 +99,15 @@ impl<T> Arena<T> {
     ///
     /// Index must be unique, `parent` must be from this arena
     #[inline]
-    unsafe fn add_node(&self, parent: Option<&Node<T>>, index: Index, value: T) -> &Node<T> {
+    unsafe fn add_node(
+        &self,
+        parent: Option<&Node<T, AS>>,
+        index: Index,
+        value: T,
+    ) -> &Node<T, AS> {
+        // SAFETY: index is unique, using same Location for accessing bucket & it's entry.
         let loc = Location::new(index);
-        // SAFETY: index is unique
-        let node = unsafe {
-            self.bucket_at(loc)
-                .acquire(loc)
-                .write(Node::new(index, parent, value), parent)
-        };
+        let node = unsafe { self.bucket_at(loc).acquire(loc).write(index, value, parent) };
 
         self.count.fetch_add(1, Relaxed);
         node
@@ -158,7 +141,7 @@ impl<T> Arena<T> {
         total
     }
 
-    pub fn contains(&self, node: &Node<T>) -> bool {
+    pub fn contains(&self, node: &Node<T, AS>) -> bool {
         self.get(node.index())
             .is_some_and(|found| ptr::eq(found, node))
     }
@@ -171,7 +154,7 @@ impl<T> Arena<T> {
     ///
     /// This is safe since `Location.bucket` is always within bounds
     #[inline]
-    fn bucket_at(&self, Location { bucket, .. }: Location) -> &Bucket<Slot<T>> {
+    fn bucket_at(&self, Location { bucket, .. }: Location) -> &Bucket<Slot<T, AS>, AS> {
         // SAFETY: Location.bucket is always within bounds
         unsafe { self.buckets.get_unchecked(bucket) }
     }

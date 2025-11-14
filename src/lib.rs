@@ -5,31 +5,43 @@
     clippy::pedantic,
     clippy::cargo,
     clippy::nursery,
-    missing_docs,
+    // missing_docs,
     rustdoc::all,
     future_incompatible
 )]
 #![allow(clippy::must_use_candidate)]
 #![allow(clippy::ref_as_ptr)]
 
-mod arena;
-mod index;
-mod node;
+pub mod atom;
 
-pub use arena::Arena;
-pub use index::{AsParent, Index};
+pub mod arena;
+pub mod index;
+pub mod node;
+
+pub use arena::{Arena, LocalArena, SharedArena};
+pub use atom::{Local, Shared};
+pub use index::Index;
 pub use node::*;
 
-// /// example for calling cargo-asm
-// #[inline(never)]
-// pub fn example() -> Arena<u32> {
-//     let a = Arena::new();
-//     let root = a.push(None, 0);
-//     for i in 0..3 {
-//         a.push(root, i);
-//     }
-//     a
-// }
+/// example 1 for calling cargo-asm
+#[inline(never)]
+pub fn local_example() -> Arena<u32, Local> {
+    example()
+}
+/// example 2 for calling cargo-asm
+#[inline(never)]
+pub fn shared_example() -> Arena<u32, Shared> {
+    example()
+}
+
+pub fn example<AS: atom::AtomSpec>() -> Arena<u32, AS> {
+    let a = Arena::new();
+    let root = a.push(None, 0);
+    a.push(Some(root.index()), 0);
+    a.push(Some(root.index()), 1);
+    a.push(Some(root.index()), 2);
+    a
+}
 
 /// Generate a tree using the given [`Arena`] & values
 ///
@@ -37,12 +49,12 @@ pub use node::*;
 /// # Examples
 ///
 /// ```rust
-/// # use silva::Arena;
+/// # use silva::{Arena, Shared};
 /// // these values will be set by the macro
 /// let root;
 /// let one;
 ///
-/// let arena = Arena::new();
+/// let arena = Arena::<_, Shared>::new();
 ///
 /// silva::tree![
 ///     &arena,

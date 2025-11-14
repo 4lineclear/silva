@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::thread;
 
-use silva::Arena;
+use silva::SharedArena as Arena;
 
 macro_rules! assert_ptr_eq {
     ($left:expr, $right:expr $(,)?) => {
@@ -41,9 +41,10 @@ fn simple() {
     let arena = Arc::new(Arena::new());
     let root = arena.push(None, "root");
 
-    let a = arena.push(root, "one");
-    let b = arena.push(root, "two").handle(&arena);
-    let c = arena.push(root, "three").index();
+    let ri = root.index();
+    let a = arena.push(Some(ri), "one");
+    let b = arena.push(Some(ri), "two").handle(&arena);
+    let c = arena.push(Some(ri), "three").index();
 
     assert_eq!(a.value, "one");
     assert_eq!(b.value, "two");
@@ -71,8 +72,8 @@ fn parallel_write() {
     let v1 = arena.clone();
     let v2 = arena.clone();
 
-    let t1 = thread::spawn(move || v1.push(root, 1).index());
-    let t2 = thread::spawn(move || v2.push(root, 2).index());
+    let t1 = thread::spawn(move || v1.push(Some(root), 1).index());
+    let t2 = thread::spawn(move || v2.push(Some(root), 2).index());
 
     let i1 = t1.join().unwrap();
     let i2 = t2.join().unwrap();
@@ -99,7 +100,7 @@ fn stress() {
             s.spawn(move || {
                 for i in i * step..(i + 1) * step {
                     barrier.wait();
-                    arena.push(root, i);
+                    arena.push(Some(root), i);
                 }
             });
         }
@@ -128,7 +129,47 @@ fn mt_read_write() {
             let tx = tx.clone();
             s.spawn(move || {
                 for i in i * step..(i + 1) * step {
-                    tx.send((arena.push(root, i).index(), i)).unwrap();
+                    tx.send((arena.push(Some(root), i).index(), i)).unwrap();
+                }
+                drop(tx);
+            });
+        }
+        drop(tx);
+
+        s.spawn(|| {
+            for (node, value) in rx {
+                assert_eq!(arena[node].value, value);
+            }
+        });
+    });
+
+    assert_eq!(arena.count(), total + 1);
+}
+
+#[test]
+fn mt_read_write_barrier() {
+    use std::sync::{Barrier, mpsc};
+
+    let n = thread::available_parallelism().unwrap().get();
+    let bar = Barrier::new(n);
+    let arena = Arena::new();
+    let root = arena.push(None, 0).index();
+    let total = if cfg!(miri) { n * 2 } else { n.pow(2) };
+    let step = total / n;
+
+    let (tx, rx) = mpsc::channel();
+    let tx = Arc::new(tx);
+
+    thread::scope(|s| {
+        let bar = &bar;
+        let arena = &arena;
+        for i in 0..n {
+            let tx = tx.clone();
+            s.spawn(move || {
+                bar.wait();
+                for i in i * step..(i + 1) * step {
+                    bar.wait();
+                    tx.send((arena.push(Some(root), i).index(), i)).unwrap();
                 }
                 drop(tx);
             });
@@ -191,11 +232,12 @@ fn tree_macro() {
 fn iter() {
     let arena = Arena::new();
     let root = arena.push(None, 0);
-    let c = arena.push(root, 2);
-    let b = arena.push(root, 1);
-    let a = arena.push(root, 0);
+    let ri = root.index();
+    let c = arena.push(Some(ri), 2);
+    let b = arena.push(Some(ri), 1);
+    let a = arena.push(Some(ri), 0);
 
-    arena.push(c, 3);
+    arena.push(Some(c.index()), 3);
     let n = [a, b, c];
 
     for (i, child) in root.children().enumerate() {
@@ -256,22 +298,6 @@ fn deeply_nested() {
         assert_eq!(arena[indices[i]].value, i);
         assert_eq!(nodes[i].value, i);
         assert_ptr_eq!(&nodes[i], &arena[indices[i]]);
-    }
-}
-
-#[test]
-fn push_all() {
-    let arena = Arena::new();
-    let root = arena.push(None, 0);
-
-    for (i, node) in arena.push_all(root, [1, 2, 3, 4, 5]).enumerate() {
-        assert_eq!(
-            node.iter_next().map(|n| n.value).collect::<Vec<_>>(),
-            (1..=i).rev().collect::<Vec<_>>()
-        );
-        assert_eq!(node.value, i + 1);
-        assert_ptr_eq!(root, node.parent());
-        assert_ptr_eq!(root.child(), node);
     }
 }
 
